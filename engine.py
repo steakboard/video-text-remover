@@ -96,12 +96,27 @@ class LamaOnnx:
         import onnxruntime as ort
         path = ensure_model(status)
         avail = ort.get_available_providers()
-        prov = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in avail]
-        self.sess = ort.InferenceSession(str(path), providers=prov + ["CPUExecutionProvider"])
-        ins = self.sess.get_inputs()
-        self.n_img, self.n_mask = ins[0].name, ins[1].name
-        shp = ins[0].shape
-        self.S = shp[2] if isinstance(shp[2], int) else 512
+        gpu = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in avail]
+        last = ""
+        # on essaie d'abord le GPU, puis le processeur ; chaque essai est validé par un test à blanc
+        for prov in ([gpu] if gpu else []) + [[]]:
+            try:
+                so = ort.SessionOptions()
+                so.enable_mem_pattern = False                    # obligatoire pour DirectML
+                so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                sess = ort.InferenceSession(str(path), sess_options=so,
+                                            providers=prov + ["CPUExecutionProvider"])
+                ins = sess.get_inputs()
+                shp = ins[0].shape
+                S = shp[2] if isinstance(shp[2], int) else 512
+                sess.run(None, {ins[0].name: np.zeros((1, 3, S, S), np.float32),
+                                ins[1].name: np.zeros((1, 1, S, S), np.float32)})
+                self.sess, self.n_img, self.n_mask, self.S = sess, ins[0].name, ins[1].name, S
+                self.provider = "GPU" if prov else "processeur (lent)"
+                return
+            except Exception as e:  # inclut les UnicodeDecodeError des messages Windows en français
+                last = repr(e)[:200]
+        raise RuntimeError("Modèle IA inutilisable : " + last)
 
     def _run(self, crop, mcrop):
         S = self.S
@@ -159,6 +174,7 @@ def process_video(src, dst, boxes, use_ai=False, precise=True, progress=lambda f
     if use_ai:
         try:
             inpaint = LamaOnnx(lambda m: progress(0.0, m))
+            progress(0.0, "Moteur IA : " + inpaint.provider)
         except Exception as e:  # pas de réseau, modèle incompatible…
             progress(0.0, "Modèle IA indisponible, passage en mode rapide.")
             inpaint = fast_inpaint
@@ -182,7 +198,17 @@ def process_video(src, dst, boxes, use_ai=False, precise=True, progress=lambda f
             if not ok:
                 break
             mask = make_mask(frame, boxes, precise)
-            ff.stdin.write((inpaint(frame, mask) if mask.any() else frame).tobytes())
+            if mask.any():
+                try:
+                    res = inpaint(frame, mask)
+                except Exception as e:  # l'IA plante en cours de route -> mode rapide
+                    print("Erreur IA :", repr(e)[:200])
+                    progress(i / max(n, 1), "L'IA a échoué, passage en mode rapide.")
+                    inpaint = fast_inpaint
+                    res = inpaint(frame, mask)
+            else:
+                res = frame
+            ff.stdin.write(res.tobytes())
             i += 1
             if i % 5 == 0 or i == n:
                 progress(min(i / max(n, 1), 1.0), f"Image {i}/{n}")
