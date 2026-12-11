@@ -1,0 +1,6 @@
+customtkinter
+opencv-python-headless
+numpy
+pillow
+imageio-ffmpeg
+onnxruntime-directml
